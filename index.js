@@ -8,6 +8,7 @@ const item = require('./routes/itemRouter');
 const order = require('./routes/orderRouter');
 const coupon = require('./routes/couponRouter');
 const tracking = require('./routes/trackingRouter');
+const assistant = require('./routes/assistantRouter');
 
 const app = express();
 
@@ -58,6 +59,7 @@ app.use('/item', item);
 app.use('/order', order);
 app.use('/coupon', coupon);
 app.use('/tracking', tracking);
+app.use('/assistant', assistant);
 
 // only listen when running locally (node index.js)
 if (require.main === module) {
