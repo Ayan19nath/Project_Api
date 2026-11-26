@@ -8,11 +8,9 @@ const User = require('../models/userModel');
 const AdminRequest = require('../models/adminRequestModel');
 const authenticate = require('../middleware/authenticate');
 const authorize = require('../middleware/authorize');
-const ownerOnly = require('../middleware/ownerOnly');
 const sendMail = require('../utils/sendMail');
 const { signToken } = require('../utils/token');
 
-const owner = [authenticate, ownerOnly];
 const googleClient = new OAuth2Client();
 const OTP_MINUTES = 10;
 const WEAK = 'Password must be at least 8 characters and include a letter, a number and a special character';
@@ -57,7 +55,7 @@ const profile = (u) => ({
 const notify = (to, subject, message, copy = false) =>
     sendMail(to, subject, message, copy).catch((err) => console.log('Mail error:', err.message));
 
-// Tell the owner when another admin makes or removes an admin (hidden copy to the official inbox)
+// Tell the owner when an admin manager changes something about admins (hidden copy to the official inbox)
 const tellOwner = async (me, text) => {
     if (me.isOwner) return;
     const boss = await User.findOne({ isOwner: true });
@@ -370,19 +368,25 @@ router.delete('/admin-requests/:id', manager, wrap(async (req, res) => {
     res.json({ message: 'Request rejected' });
 }));
 
-// ========== GIVE OR TAKE BACK THE POWER TO MANAGE ADMINS (owner only) ==========
-router.put('/:id/manage-admins', owner, wrap(async (req, res) => {
+// ========== GIVE OR TAKE BACK THE POWER TO MANAGE ADMINS (owner or admin manager) ==========
+// Never for the owner account, never for yourself.
+router.put('/:id/manage-admins', manager, wrap(async (req, res) => {
     const target = await User.findById(req.params.id);
     if (!target || target.role !== 'admin' || target.isOwner) {
         return res.status(400).json({ message: 'Only another admin can get this power' });
+    }
+    if (String(target._id) === String(req.me._id)) {
+        return res.status(400).json({ message: 'You cannot change your own power' });
     }
 
     target.canManageAdmins = req.body.allow === true;
     await target.save();
 
+    const who = req.me.isOwner ? 'The owner' : 'An admin manager';
     await notify(target.Email, 'Your admin permissions changed', target.canManageAdmins
-        ? 'The owner gave you the power to approve admin requests and remove other admins. Use it carefully.'
-        : 'The owner took back your power to approve admin requests and remove other admins.', true);
+        ? `${who} gave you the power to manage admins: approve requests, edit and remove admins and customers, and give this power to other admins. Use it carefully.`
+        : `${who} took back your power to manage admins.`, true);
+    await tellOwner(req.me, `${target.canManageAdmins ? 'gave' : 'took back'} the manager power of ${target.Email}.`);
     res.json({ canManageAdmins: target.canManageAdmins });
 }));
 
@@ -392,27 +396,32 @@ router.get('/', authenticate, authorize('admin'), wrap(async (req, res) => {
 }));
 
 // ========== UPDATE A USER (the user themselves, or an admin) ==========
+// Customers: any admin. Admins: the owner or an admin manager. The owner: only himself.
 router.put('/:id', authenticate, wrap(async (req, res) => {
-    const isSelf = req.user.id === req.params.id;
-    if (!isSelf && req.user.role !== 'admin') {
-        return res.status(403).json({ message: 'You can only update your own account' });
-    }
-
-    const target = await User.findById(req.params.id);
+    const [me, target] = await Promise.all([User.findById(req.user.id), User.findById(req.params.id)]);
+    if (!me) return res.status(401).json({ message: 'Invalid token.' });
     if (!target) return res.status(404).json({ message: 'User not found' });
-    if (target.role === 'admin' && !isSelf && !req.user.isOwner) {
-        return res.status(403).json({ message: 'Only the owner can edit an admin' });
+
+    const isSelf = String(me._id) === String(target._id);
+    const power = me.role === 'admin' && (me.isOwner || me.canManageAdmins); // owner or admin manager
+    if (!isSelf) {
+        if (me.role !== 'admin') return res.status(403).json({ message: 'You can only update your own account' });
+        if (target.isOwner) return res.status(403).json({ message: 'The owner account cannot be changed by anyone else' });
+        if (target.role === 'admin' && !power) return res.status(403).json({ message: 'You do not have the power to edit admins' });
     }
 
     // only these fields can be changed here (passwords use /user/me/password)
     ['First_name', 'Last_name', 'Mobile', 'DOB'].forEach((f) => req.body[f] !== undefined && (target[f] = req.body[f]));
-    // only the owner can change a role (someone who is no longer an admin loses the manage power too)
-    if (req.user.isOwner && !target.isOwner && ['customer', 'admin'].includes(req.body.role)) {
+
+    // the owner and admin managers can change a role (never their own, never the owner's)
+    const before = target.role;
+    if (power && !isSelf && ['customer', 'admin'].includes(req.body.role)) {
         target.role = req.body.role;
-        if (target.role !== 'admin') target.canManageAdmins = false;
+        if (target.role !== 'admin') target.canManageAdmins = false; // someone who is no longer an admin loses the power
     }
 
     await target.save();
+    if (target.role !== before) await tellOwner(me, `changed the role of ${target.Email} from ${before} to ${target.role}.`);
     res.json(profile(target));
 }));
 
